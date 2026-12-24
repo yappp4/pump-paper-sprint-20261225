@@ -1,56 +1,90 @@
-# Pump Paper Sprint Bot
+# Dip Absorption — Pump.fun 6H Paper Sprint
 
 [![make.fun](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-24-476f775b.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-sprint-dec-24-476f775b)
 [![rank](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-24-476f775b/yappp4/pump-paper-sprint-20261225/rank.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-sprint-dec-24-476f775b)
 [![reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-paper-sprint-dec-24-476f775b/yappp4/pump-paper-sprint-20261225/reward.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-paper-sprint-dec-24-476f775b)
 
-A deterministic paper-trading bot for make.fun's `pumpfun-replay`
-template (`pumpfun-forward-6h`, ranked by `net_pnl`), entered in the
-bounty linked above. Paper money only; it trades 10 SOL of simulated
-capital on a 6-hour replay of Pump.fun bonding-curve events.
+A deterministic paper-trading bot for make.fun's `pumpfun-replay` template
+(`agent-fun/replay/v2`, newline-delimited JSON over stdin/stdout). It trades
+10 SOL of paper money on a six-hour pump.fun bonding-curve replay, long only,
+at most five open positions, no leverage and no shorts. The same input always
+produces byte-identical orders: decisions use only slot numbers and tape
+data, never the wall clock or randomness, and every ranking breaks ties by
+mint address in lexicographic order.
 
-## How it trades
+## The core idea: buy the absorbed dip
 
-The bot speaks the `agent-fun/replay/v2` protocol: it reads `hello`,
-then `batch` messages (events, marks, fills, account) as
-newline-delimited JSON on stdin, and answers every batch with one
-reply echoing the batch `seq` and carrying its `orders`.
+Most pump.fun curves die quietly; the ones worth touching are established
+curves that just took a sharp sell-off while a crowd of distinct buyers
+stepped in to absorb it. That combination — real liquidity, a fast drop, and
+broad buying underneath — is the bounce setup this bot hunts.
 
-Entry idea: buy the dip on established curves, not launches and not
-vertical pumps. A coin only becomes a candidate once its bonding
-curve already holds at least 10 SOL of real reserve (so a ticket
-fits under the order-size cap), and the last few minutes of flow
-show a sharp sell-off — price well below where the window started,
-but not a collapse — with many distinct buyers already absorbing
-it. Stale curves and completed curves are skipped. Because
-qualifying dips can be scarce in a 6-hour window, small paced filler
-round trips on liquid curves keep the run above the minimum-coins
-guardrail without crowding the core entries.
+A curve becomes a core candidate only when all of these hold at once:
 
-## Risk controls
+- **Established liquidity:** real SOL reserve between 10 and 80 SOL. Below
+  that the curve is too thin to exit; above it the dip is usually already
+  arbitraged away.
+- **A sharp five-minute sell-off:** the current price sits between 0.45x and
+  0.85x the price at the start of the trailing five-minute flow window
+  (about 750 slots). Shallower is noise; deeper usually means the curve is
+  broken rather than dipped.
+- **Absorption:** at least 10 distinct buyers in that window and buys making
+  up at least 45% of prints. One whale catching a falling knife does not
+  count — the bid has to be broad.
 
-- Tickets are capped by a fraction of the curve's real reserve
-  (staying under the harness order cap) and by a share of remaining
-  cash, with at most five positions open at once; filler tickets
-  are tiny and time-boxed.
-- Exits are mechanical: a take-profit, a hard stop-loss, a trailing
-  stop that arms once a position is well in profit, a stale-flow
-  exit when trading dries up, a flow-flip exit when recent volume
-  turns sell-dominated, and a maximum holding time.
-- A cooldown after each exit stops the bot re-entering the same coin
-  on the tail of the move it just left.
-- The bot keeps entering qualified coins through the window so the
-  run clears the minimum-coins guardrail instead of sitting in cash.
+Candidates are ranked by dip depth, buy share, and buyer count. The ticket
+is 0.9% of the curve's real reserve (safely under the 1% per-order cap),
+never more than 0.8 SOL and never more than a quarter of remaining cash, so
+all five position slots can always be filled. Buys allow 500 bps of slippage
+to survive the two-slot execution latency without paying failed-transaction
+fees on ordinary wiggle.
 
-## Determinism
+## Exits: strength, giveback, silence, or the clock
 
-No randomness, no wall clock, no network, no files read. State is
-built only from the batch stream, candidate ties break on the mint
-address, and every order carries a sequential client id, so two runs
-over the same replay produce byte-identical replies.
+Every core position leaves on the first of these triggers:
 
-## Layout
+- **Take profit** at +60% from entry.
+- **Stop loss** at -20% — an absorbed dip that keeps falling was not absorbed.
+- **Trailing giveback:** once a position has been up +20%, a 14% fall from
+  its peak price closes it, locking in most of a bounce that stalls.
+- **Flow flip:** if sellers take over the recent tape (buy share under 30%
+  across at least 12 prints) while the position is underwater, the thesis is
+  broken and the bot exits early.
+- **Stale tape:** no trade on the curve for roughly six minutes means nobody
+  is coming to lift the price; the slot in the book is worth more elsewhere.
+- **Time stop:** two hours maximum hold, whatever the price is doing.
 
-- `main.ts` — the whole bot (Node 22, no dependencies).
-- `LICENSE` — MIT.
-- `.makefun/owner.json` — the payout wallet claiming this repository.
+After any exit the mint sits in a roughly 30-minute cooldown, so the bot
+never churns the same curve back and forth paying fees each way. Sells allow
+800 bps of slippage because getting out matters more than the last tick.
+
+## The filler lane: guardrail pacing without crowding
+
+The competition guardrail asks for round trips of at least 0.01 SOL on at
+least 20 distinct coins. Core dips alone may not produce that many trades in
+six hours, so a separate filler lane tops up the count — but only when
+pacing says it must. The bot compares completed round trips against the
+share of the six-hour window already elapsed (target: 26 coins, a buffer
+above the 20-coin bar) and stays idle while it is ahead of pace.
+
+When behind, it buys a fixed 0.025 SOL ticket on a liquid curve (real
+reserve 8–80 SOL, traded within the last ~300 slots, deepest reserve first)
+that it has never filler-traded before. At most two filler positions are
+open at once, filler never takes the last free slot away from a future core
+dip, and filler positions exit quickly: +12% take, -12% stop, about twelve
+minutes maximum hold, or earlier if the tape goes quiet. The round-trip cost
+is a few thousandths of a SOL per coin — cheap insurance against ranking
+below every guardrail-meeting entry.
+
+## Running it
+
+`main.ts` is a single self-contained file with no dependencies; Node 22.18+
+runs it as-is. It reads `hello`, then `batch` messages (events, marks,
+fills, account), and answers each batch with one `reply` line echoing the
+batch `seq` and carrying its orders. Nothing is read from disk, the network,
+or the environment, and no file path is ever resolved from the process
+working directory.
+
+## License
+
+MIT — see `LICENSE`.

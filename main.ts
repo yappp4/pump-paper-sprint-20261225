@@ -1,356 +1,452 @@
-// SPDX-License-Identifier: MIT
-// Deterministic paper-trading bot for the pumpfun-replay harness
-// (agent-fun/replay/v2): hello -> batch* -> done on stdin, one reply
-// per batch on stdout echoing its seq, orders inside the reply.
-// Strategy in one line: buy established bonding curves after a
-// sharp sell-off while broad buying is already stepping back in,
-// size against the curve's real reserve, and leave fast when the
-// recovery fails. Small paced filler trades on liquid curves keep
-// the run above the minimum-coins guardrail. No randomness, no
-// clock, no network: the same batches always produce the same
-// orders.
+// Dip-absorption paper trader for the pump.fun 6-hour replay.
+//
+// Idea in one line: established bonding curves that just got sold down hard
+// while many distinct buyers are absorbing the flow tend to bounce; buy that
+// dip with a small, reserve-relative ticket, then leave on strength, on a
+// trailing giveback, or when the tape goes quiet. A separate paced filler
+// lane keeps the distinct-coin round-trip guardrail reachable without ever
+// crowding the core book.
+//
+// Protocol: agent-fun/replay/v2, newline-delimited JSON on stdin/stdout.
+// Everything here is deterministic: no wall clock, no randomness, and every
+// ranking ends in a lexicographic mint tie-break so two runs agree exactly.
 
 import { createInterface } from "node:readline";
 
-const LAMPORTS = 1_000_000_000;
+const LAMPORTS_PER_SOL = 1_000_000_000;
 
-// ---- tunables (SOL-denominated where the name says so) ----
-const CFG = {
-  // entry window on the curve: enough real SOL that the 1%-of-real
-  // order cap allows a meaningful ticket, below graduation so the
-  // recovery still has room.
-  minRealSol: 10,
-  maxRealSol: 80,
-  ticketSol: 1.0, // target ticket before the reserve cap
-  minTicketSol: 0.05, // below this the round trip is not worth fees
-  reserveFrac: 0.009, // stay under the 100bps-of-real-reserve cap
-  // dip confirmation over a short slot window
-  flowWindowSlots: 750, // ~5 minutes of slots
-  minTrades: 20,
-  minBuyers: 10,
-  minBuyShare: 0.45, // buyers already absorbing the sell-off
-  dipLiftMin: 0.45, // price vs window start: a dip, not a rug
-  dipLiftMax: 0.85,
-  maxAgeSlots: 45_000, // ignore stale curves (~5h)
-  cooldownSlots: 3_000, // no re-entry right after an exit
-  // exits
-  takeProfit: 0.6, // +60% on entry price: bank it
-  trailArm: 0.2, // trailing stop arms after +20%
-  trailGiveBack: 0.14, // exit if price falls 14% from the peak
-  stopLoss: -0.2, // hard stop
-  staleSlots: 3_000, // no trade for ~20min while held: leave
-  maxHoldSlots: 18_000, // ~2h time stop
-  flowFlipShare: 0.35, // window buy share collapses: leave
-  slippageBps: 1200,
-  // guardrail filler: tiny paced round trips on liquid curves so
-  // the run clears the >=20-coins bar even when few dips qualify
-  fillerTargetCoins: 26,
-  fillerTicketSol: 0.025,
-  fillerHoldSlots: 600,
-  windowSlots: 54_000, // the 6h final window, for pacing only
+// Slot clock: Solana targets ~400ms per slot, so these spans are approximate
+// durations expressed in the only clock the replay gives us.
+const FLOW_WINDOW_SLOTS = 750; // ~5 minutes of tape for dip detection
+const CORE_TIME_STOP_SLOTS = 18_000; // ~2 hours maximum core hold
+const FILLER_TIME_STOP_SLOTS = 1_800; // ~12 minutes maximum filler hold
+const REENTRY_COOLDOWN_SLOTS = 4_500; // ~30 minutes before a mint is eligible again
+const SIX_HOUR_SLOTS = 54_000; // the full replay window, for filler pacing
+const STALE_SLOTS = 900; // no fresh trade for ~6 minutes means a dead tape
+
+// Core dip-entry filters.
+const CORE_REAL_MIN_SOL = 10;
+const CORE_REAL_MAX_SOL = 80;
+const DIP_RATIO_LOW = 0.45; // price now vs price at window start
+const DIP_RATIO_HIGH = 0.85;
+const MIN_DISTINCT_BUYERS = 10;
+const MIN_BUY_SHARE = 0.45;
+const TICKET_BPS_OF_REAL = 90; // 0.9% of real reserve, under the 100bps cap
+const TICKET_CAP_SOL = 0.8;
+
+// Filler lane: tiny tickets on liquid curves, only to keep pace.
+const FILLER_REAL_MIN_SOL = 8;
+const FILLER_REAL_MAX_SOL = 80;
+const FILLER_TICKET_SOL = 0.025;
+const FILLER_TARGET_COINS = 26;
+const FILLER_MAX_OPEN = 2;
+const FILLER_FRESH_SLOTS = 300; // last trade must be this recent
+
+// Exit rules.
+const TAKE_PROFIT = 1.6; // +60%
+const STOP_LOSS = 0.8; // -20%
+const TRAIL_ARM = 1.2; // trailing only arms after +20%
+const TRAIL_GIVEBACK = 0.86; // then exit on a 14% fall from the peak
+const FILLER_TAKE = 1.12;
+const FILLER_STOP = 0.88;
+
+const BUY_SLIPPAGE_BPS = 500;
+const SELL_SLIPPAGE_BPS = 800;
+
+type TradePrint = {
+  slot: number;
+  price: number;
+  isBuy: boolean;
+  user: string;
 };
 
-type Order =
-  | { side: "buy"; client_id: string; mint: string; quote_lamports: string; max_slippage_bps: number }
-  | { side: "sell"; client_id: string; mint: string; token_amount: string; max_slippage_bps: number };
-
-interface FlowTick { slot: number; sol: number; buy: boolean; user: string; price: number }
-
-interface Coin {
+type CurveState = {
   mint: string;
-  bornSlot: number;
-  lastSlot: number;
-  price: number; // lamports per token unit, from virtual reserves
-  realSol: number;
-  virtSol: number;
-  complete: boolean;
-  ticks: FlowTick[]; // recent trades, pruned to the flow window
-  head: number; // index of first live tick (avoids O(n) shifts)
-}
+  realQuote: number; // lamports, as a float for ratio maths
+  virtualQuote: number;
+  virtualToken: number;
+  lastTradeSlot: number;
+  completed: boolean;
+  prints: TradePrint[];
+};
 
-interface Position {
+type Holding = {
   mint: string;
+  lane: "core" | "filler";
   entrySlot: number;
   entryPrice: number;
   peakPrice: number;
-  costSol: number;
-  tokens: bigint;
-  pendingSell: boolean;
-  filler: boolean;
+  lastTradeSlotSeen: number;
+};
+
+type Order = Record<string, unknown>;
+
+const curves = new Map<string, CurveState>();
+const holdings = new Map<string, Holding>();
+const pendingBuys = new Map<string, "core" | "filler">();
+const pendingSells = new Set<string>();
+const cooldownUntil = new Map<string, number>();
+const boughtEnough = new Set<string>(); // filled buys of at least 0.01 SOL
+const soldAfterBuy = new Set<string>(); // filled sells on those mints
+const fillerAttempted = new Set<string>();
+
+let maxOpenPositions = 5;
+let maxOrdersPerBatch = 16;
+let firstSlotSeen: number | null = null;
+let orderCounter = 0;
+
+function priceOf(curve: CurveState): number {
+  if (curve.virtualToken <= 0) return 0;
+  return curve.virtualQuote / curve.virtualToken;
 }
 
-const coins = new Map<string, Coin>();
-const positions = new Map<string, Position>();
-const pendingBuys = new Set<string>();
-const pendingFiller = new Set<string>();
-const lastExitSlot = new Map<string, number>();
-const tradedMints = new Set<string>();
-let cashSol = 10;
-let maxOpen = 5;
-let maxOrders = 16;
-let orderSeq = 0;
-let startSlot = -1;
-let lastSlotSeen = -1;
-
-function num(v: unknown): number {
-  const n = typeof v === "string" ? Number(v) : typeof v === "number" ? v : 0;
-  return Number.isFinite(n) ? n : 0;
-}
-
-function coinFor(mint: string, slot: number): Coin {
-  let c = coins.get(mint);
-  if (!c) {
-    c = { mint, bornSlot: slot, lastSlot: slot, price: 0, realSol: 0, virtSol: 0, complete: false, ticks: [], head: 0 };
-    coins.set(mint, c);
+function curveFor(mint: string): CurveState {
+  let curve = curves.get(mint);
+  if (!curve) {
+    curve = {
+      mint,
+      realQuote: 0,
+      virtualQuote: 0,
+      virtualToken: 0,
+      lastTradeSlot: -1,
+      completed: false,
+      prints: [],
+    };
+    curves.set(mint, curve);
   }
-  return c;
+  return curve;
 }
 
-function prune(c: Coin, slot: number): void {
-  const cutoff = slot - CFG.flowWindowSlots;
-  while (c.head < c.ticks.length && c.ticks[c.head].slot < cutoff) c.head++;
-  if (c.head > 512 && c.head * 2 > c.ticks.length) {
-    c.ticks = c.ticks.slice(c.head);
-    c.head = 0;
-  }
-}
-
-interface Flow { trades: number; buyers: number; buySol: number; sellSol: number; firstPrice: number }
-
-function flowOf(c: Coin): Flow {
-  let buySol = 0, sellSol = 0, trades = 0;
-  const buyers = new Set<string>();
-  let firstPrice = 0;
-  for (let i = c.head; i < c.ticks.length; i++) {
-    const t = c.ticks[i];
-    trades++;
-    if (firstPrice === 0 && t.price > 0) firstPrice = t.price;
-    if (t.buy) { buySol += t.sol; buyers.add(t.user); } else sellSol += t.sol;
-  }
-  return { trades, buyers: buyers.size, buySol, sellSol, firstPrice };
-}
-
-function onEvent(ev: any, slot: number): void {
+function ingestEvent(ev: any): void {
   if (!ev || typeof ev.mint !== "string") return;
-  const c = coinFor(ev.mint, slot);
-  c.lastSlot = slot;
-  if (ev.event === "CreateEvent") {
-    c.bornSlot = slot;
-    const vq = num(ev.virtual_quote_reserves) / LAMPORTS;
-    const vt = num(ev.virtual_token_reserves);
-    if (vt > 0) { c.price = (vq * LAMPORTS) / vt; c.virtSol = vq; }
+  const curve = curveFor(ev.mint);
+  if (ev.event === "CompleteEvent") {
+    curve.completed = true;
     return;
   }
-  if (ev.event === "CompleteEvent") { c.complete = true; return; }
   if (ev.event !== "TradeEvent") return;
-  const vq = num(ev.virtual_quote_reserves);
-  const vt = num(ev.virtual_token_reserves);
-  if (vt > 0 && vq > 0) c.price = vq / vt;
-  c.virtSol = vq / LAMPORTS;
-  c.realSol = num(ev.real_quote_reserves) / LAMPORTS;
-  c.ticks.push({
-    slot,
-    sol: num(ev.quote_amount || ev.sol_amount) / LAMPORTS,
-    buy: ev.is_buy === true,
-    user: typeof ev.user === "string" ? ev.user : "",
-    price: c.price,
-  });
-  prune(c, slot);
+  curve.virtualQuote = Number(ev.virtual_quote_reserves ?? ev.virtual_sol_reserves ?? 0);
+  curve.virtualToken = Number(ev.virtual_token_reserves ?? 0);
+  curve.realQuote = Number(ev.real_quote_reserves ?? ev.real_sol_reserves ?? 0);
+  const slot = Number(ev.slot ?? 0);
+  curve.lastTradeSlot = Math.max(curve.lastTradeSlot, slot);
+  const price = priceOf(curve);
+  if (price > 0) {
+    curve.prints.push({ slot, price, isBuy: Boolean(ev.is_buy), user: String(ev.user ?? "") });
+  }
 }
 
-function onFill(f: any, slot: number): void {
-  if (!f || typeof f.mint !== "string") return;
-  if (f.side === "buy") {
-    const wasFiller = pendingFiller.has(f.mint);
-    pendingBuys.delete(f.mint);
-    pendingFiller.delete(f.mint);
-    if (f.status === "filled" && !positions.has(f.mint)) {
-      const c = coins.get(f.mint);
-      const tokens = BigInt(f.token_amount || "0");
-      const cost = num(f.quote_lamports) / LAMPORTS;
-      if (tokens > 0n && c && c.price > 0) {
-        positions.set(f.mint, {
-          mint: f.mint, entrySlot: slot, entryPrice: c.price,
-          peakPrice: c.price, costSol: cost, tokens, pendingSell: false,
-          filler: wasFiller,
-        });
-        tradedMints.add(f.mint);
-      }
+function ingestMark(mark: any): void {
+  if (!mark || typeof mark.mint !== "string") return;
+  const curve = curveFor(mark.mint);
+  curve.virtualQuote = Number(mark.virtual_quote_reserves ?? curve.virtualQuote);
+  curve.virtualToken = Number(mark.virtual_token_reserves ?? curve.virtualToken);
+  curve.realQuote = Number(mark.real_quote_reserves ?? curve.realQuote);
+}
+
+function prunePrints(curve: CurveState, nowSlot: number): void {
+  const cutoff = nowSlot - FLOW_WINDOW_SLOTS;
+  let drop = 0;
+  while (drop < curve.prints.length && curve.prints[drop].slot < cutoff) drop += 1;
+  if (drop > 0) curve.prints.splice(0, drop);
+}
+
+function ingestFill(fill: any, nowSlot: number): void {
+  if (!fill || typeof fill.mint !== "string") return;
+  const mint: string = fill.mint;
+  if (fill.side === "buy") {
+    const lane = pendingBuys.get(mint) ?? "core";
+    pendingBuys.delete(mint);
+    if (fill.status === "filled") {
+      if (Number(fill.quote_lamports ?? 0) >= 10_000_000) boughtEnough.add(mint);
+      const curve = curves.get(mint);
+      const tokens = Number(fill.token_amount ?? 0);
+      const spent = Number(fill.quote_lamports ?? 0);
+      const entryPrice = tokens > 0 ? spent / tokens : curve ? priceOf(curve) : 0;
+      holdings.set(mint, {
+        mint,
+        lane,
+        entrySlot: nowSlot,
+        entryPrice,
+        peakPrice: entryPrice,
+        lastTradeSlotSeen: curve ? curve.lastTradeSlot : nowSlot,
+      });
+    } else {
+      cooldownUntil.set(mint, nowSlot + 750);
     }
-  } else if (f.side === "sell") {
-    const p = positions.get(f.mint);
-    if (f.status === "filled") {
-      positions.delete(f.mint);
-      lastExitSlot.set(f.mint, slot);
-    } else if (p) {
-      p.pendingSell = false; // rejected/failed: retry on a later batch
+  } else if (fill.side === "sell") {
+    pendingSells.delete(mint);
+    if (fill.status === "filled") {
+      if (boughtEnough.has(mint)) soldAfterBuy.add(mint);
+      holdings.delete(mint);
+      cooldownUntil.set(mint, nowSlot + REENTRY_COOLDOWN_SLOTS);
     }
   }
 }
 
-function exitReason(p: Position, c: Coin, slot: number): string | null {
-  if (p.filler) {
-    if (c.complete) return "complete";
-    if (slot - p.entrySlot >= CFG.fillerHoldSlots) return "filler-time";
-    if (c.price > 0) {
-      const r = c.price / p.entryPrice - 1;
-      if (r >= 0.06 || r <= -0.06) return "filler-band";
+// ---------------------------------------------------------------------------
+// Exits. Checked before any new entry so a batch never both sells a mint and
+// buys it back, and so freed slots are visible to the entry scan below.
+// ---------------------------------------------------------------------------
+
+function flowStats(curve: CurveState): { buyers: number; buyShare: number; prints: number } {
+  const distinct = new Set<string>();
+  let buys = 0;
+  for (const print of curve.prints) {
+    if (print.isBuy) {
+      buys += 1;
+      if (print.user) distinct.add(print.user);
     }
-    return null;
   }
-  if (c.complete) return "complete";
-  if (c.price <= 0) return null;
-  if (c.price > p.peakPrice) p.peakPrice = c.price;
-  const ret = c.price / p.entryPrice - 1;
-  const held = slot - p.entrySlot;
-  if (ret >= CFG.takeProfit) return "take-profit";
-  if (ret <= CFG.stopLoss) return "stop-loss";
-  if (p.peakPrice / p.entryPrice - 1 >= CFG.trailArm &&
-      c.price <= p.peakPrice * (1 - CFG.trailGiveBack)) return "trailing";
-  if (slot - c.lastSlot >= CFG.staleSlots) return "stale";
-  if (held >= CFG.maxHoldSlots) return "time";
-  if (held >= 600) {
-    const fl = flowOf(c);
-    const total = fl.buySol + fl.sellSol;
-    if (total > 0.4 && fl.buySol / total < CFG.flowFlipShare && ret < 0.05) return "flow-flip";
-  }
-  return null;
+  const total = curve.prints.length;
+  return { buyers: distinct.size, buyShare: total > 0 ? buys / total : 0, prints: total };
 }
 
-function entryScore(c: Coin, slot: number): number {
-  if (c.complete || c.price <= 0) return -1;
-  if (c.realSol < CFG.minRealSol || c.realSol > CFG.maxRealSol) return -1;
-  if (slot - c.bornSlot > CFG.maxAgeSlots) return -1;
-  if (slot - c.lastSlot > 300) return -1; // flow must be live
-  const lastExit = lastExitSlot.get(c.mint);
-  if (lastExit !== undefined && slot - lastExit < CFG.cooldownSlots) return -1;
-  const fl = flowOf(c);
-  if (fl.trades < CFG.minTrades || fl.buyers < CFG.minBuyers) return -1;
-  const total = fl.buySol + fl.sellSol;
-  if (total <= 0 || fl.firstPrice <= 0) return -1;
-  const buyShare = fl.buySol / total;
-  if (buyShare < CFG.minBuyShare) return -1;
-  const lift = c.price / fl.firstPrice;
-  // established curve sold off hard in the window, buyers stepping in
-  if (lift > CFG.dipLiftMax || lift < CFG.dipLiftMin) return -1;
-  // rank deeper dips with more two-way volume and broader buying
-  return (1 - lift) * total * Math.min(2, fl.buyers / 12);
+function shouldExit(holding: Holding, curve: CurveState | undefined, nowSlot: number): boolean {
+  if (!curve || curve.completed) return true;
+  const price = priceOf(curve);
+  if (price <= 0 || holding.entryPrice <= 0) return false;
+  if (price > holding.peakPrice) holding.peakPrice = price;
+  const ratio = price / holding.entryPrice;
+  const heldSlots = nowSlot - holding.entrySlot;
+  const quietSlots = nowSlot - curve.lastTradeSlot;
+
+  if (holding.lane === "filler") {
+    if (ratio >= FILLER_TAKE || ratio <= FILLER_STOP) return true;
+    if (heldSlots >= FILLER_TIME_STOP_SLOTS) return true;
+    if (quietSlots >= STALE_SLOTS && heldSlots >= 450) return true;
+    return false;
+  }
+
+  if (ratio >= TAKE_PROFIT) return true;
+  if (ratio <= STOP_LOSS) return true;
+  const peakRatio = holding.peakPrice / holding.entryPrice;
+  if (peakRatio >= TRAIL_ARM && price <= holding.peakPrice * TRAIL_GIVEBACK) return true;
+  if (heldSlots >= CORE_TIME_STOP_SLOTS) return true;
+  // Stale tape: nothing has traded for a while, so the bounce thesis is dead
+  // and the slot in the book is worth more than the position.
+  if (quietSlots >= STALE_SLOTS && heldSlots >= 750) return true;
+  // Flow flip: sellers have taken over the recent tape while we are under
+  // water, which is exactly the absorption failure this strategy fears.
+  const stats = flowStats(curve);
+  if (stats.prints >= 12 && stats.buyShare < 0.3 && ratio < 0.95 && heldSlots >= 375) return true;
+  return false;
 }
 
-function decide(slot: number): Order[] {
-  const orders: Order[] = [];
-  // exits first: freeing a slot matters more than a new entry
-  for (const p of positions.values()) {
-    if (orders.length >= maxOrders) break;
-    if (p.pendingSell) continue;
-    const c = coins.get(p.mint);
-    if (!c) continue;
-    if (exitReason(p, c, slot)) {
-      p.pendingSell = true;
+function nextClientId(tag: string): string {
+  orderCounter += 1;
+  return `${tag}-${orderCounter}`;
+}
+
+function collectExits(positions: any[], nowSlot: number, orders: Order[]): void {
+  const sorted = [...positions].sort((a, b) => String(a.mint).localeCompare(String(b.mint)));
+  for (const position of sorted) {
+    if (orders.length >= maxOrdersPerBatch) return;
+    const mint = String(position.mint);
+    if (pendingSells.has(mint)) continue;
+    const tokens = String(position.token_amount ?? "0");
+    if (tokens === "0") continue;
+    let holding = holdings.get(mint);
+    if (!holding) {
+      // A position we have no record of (should not happen): adopt it as a
+      // core holding priced at its average cost so exits still apply.
+      const curve = curves.get(mint);
+      const tokenCount = Number(tokens);
+      const cost = Number(position.cost_lamports ?? 0);
+      const entryPrice = tokenCount > 0 ? cost / tokenCount : curve ? priceOf(curve) : 0;
+      holding = {
+        mint,
+        lane: "core",
+        entrySlot: nowSlot,
+        entryPrice,
+        peakPrice: entryPrice,
+        lastTradeSlotSeen: curve ? curve.lastTradeSlot : nowSlot,
+      };
+      holdings.set(mint, holding);
+    }
+    if (shouldExit(holding, curves.get(mint), nowSlot)) {
+      pendingSells.add(mint);
       orders.push({
-        side: "sell", client_id: `s${++orderSeq}`, mint: p.mint,
-        token_amount: p.tokens.toString(), max_slippage_bps: CFG.slippageBps,
+        side: "sell",
+        client_id: nextClientId("x"),
+        mint,
+        token_amount: tokens,
+        max_slippage_bps: SELL_SLIPPAGE_BPS,
       });
     }
   }
-  const openCount = positions.size + pendingBuys.size;
-  if (openCount >= maxOpen || orders.length >= maxOrders) return orders;
-  // guardrail awareness: the run wants round trips on >=20 coins,
-  // so keep taking qualified entries instead of sitting on cash
-  const candidates: { c: Coin; score: number }[] = [];
-  for (const c of coins.values()) {
-    if (positions.has(c.mint) || pendingBuys.has(c.mint)) continue;
-    const score = entryScore(c, slot);
-    if (score > 0) candidates.push({ c, score });
+}
+
+// ---------------------------------------------------------------------------
+// Core entries: the dip-absorption scan.
+// ---------------------------------------------------------------------------
+
+type Candidate = { mint: string; score: number; ticketLamports: number };
+
+function scanCoreCandidates(nowSlot: number, cashLamports: number): Candidate[] {
+  const found: Candidate[] = [];
+  for (const curve of curves.values()) {
+    if (curve.completed) continue;
+    if (holdings.has(curve.mint) || pendingBuys.has(curve.mint) || pendingSells.has(curve.mint)) continue;
+    if ((cooldownUntil.get(curve.mint) ?? 0) > nowSlot) continue;
+    const realSol = curve.realQuote / LAMPORTS_PER_SOL;
+    if (realSol < CORE_REAL_MIN_SOL || realSol > CORE_REAL_MAX_SOL) continue;
+    prunePrints(curve, nowSlot);
+    if (curve.prints.length < 15) continue;
+    const windowStartPrice = curve.prints[0].price;
+    const price = priceOf(curve);
+    if (windowStartPrice <= 0 || price <= 0) continue;
+    const dipRatio = price / windowStartPrice;
+    if (dipRatio < DIP_RATIO_LOW || dipRatio > DIP_RATIO_HIGH) continue;
+    const stats = flowStats(curve);
+    if (stats.buyers < MIN_DISTINCT_BUYERS) continue;
+    if (stats.buyShare < MIN_BUY_SHARE) continue;
+    // Ticket: 0.9% of the real reserve, capped, and never more than a
+    // quarter of remaining cash so five slots can always be filled.
+    let ticket = Math.floor((curve.realQuote * TICKET_BPS_OF_REAL) / 10_000);
+    ticket = Math.min(ticket, Math.floor(TICKET_CAP_SOL * LAMPORTS_PER_SOL));
+    ticket = Math.min(ticket, Math.floor(cashLamports / 4));
+    if (ticket < 10_000_000) continue;
+    // Deeper dip plus broader absorption ranks first.
+    const score = (1 - dipRatio) * 2 + stats.buyShare + Math.min(stats.buyers, 40) / 100;
+    found.push({ mint: curve.mint, score, ticketLamports: ticket });
   }
-  candidates.sort((a, b) => b.score - a.score || (a.c.mint < b.c.mint ? -1 : 1));
-  for (const { c } of candidates) {
-    if (positions.size + pendingBuys.size >= maxOpen) break;
-    if (orders.length >= maxOrders) break;
-    const ticket = Math.min(CFG.ticketSol, c.realSol * CFG.reserveFrac, cashSol * 0.25);
-    if (ticket < CFG.minTicketSol) continue;
-    pendingBuys.add(c.mint);
+  found.sort((a, b) => b.score - a.score || a.mint.localeCompare(b.mint));
+  return found;
+}
+
+// ---------------------------------------------------------------------------
+// Filler lane: paced against the six-hour window so the round-trip guardrail
+// is met by small, liquid, short-lived tickets instead of a late scramble.
+// ---------------------------------------------------------------------------
+
+function fillerPaceBehind(nowSlot: number): boolean {
+  if (firstSlotSeen === null) return false;
+  const elapsed = Math.min(nowSlot - firstSlotSeen, SIX_HOUR_SLOTS);
+  const expectedByNow = (FILLER_TARGET_COINS * elapsed) / SIX_HOUR_SLOTS;
+  const inFlight = [...holdings.values()].filter((h) => h.lane === "filler").length + pendingBuys.size;
+  return soldAfterBuy.size + inFlight < expectedByNow;
+}
+
+function scanFillerCandidate(nowSlot: number): string | null {
+  const liquid: { mint: string; realSol: number }[] = [];
+  for (const curve of curves.values()) {
+    if (curve.completed) continue;
+    if (holdings.has(curve.mint) || pendingBuys.has(curve.mint) || pendingSells.has(curve.mint)) continue;
+    if (fillerAttempted.has(curve.mint) || soldAfterBuy.has(curve.mint)) continue;
+    if ((cooldownUntil.get(curve.mint) ?? 0) > nowSlot) continue;
+    const realSol = curve.realQuote / LAMPORTS_PER_SOL;
+    if (realSol < FILLER_REAL_MIN_SOL || realSol > FILLER_REAL_MAX_SOL) continue;
+    if (nowSlot - curve.lastTradeSlot > FILLER_FRESH_SLOTS) continue;
+    liquid.push({ mint: curve.mint, realSol });
+  }
+  // Deepest reserve first (cheapest round trip), mint order breaks ties.
+  liquid.sort((a, b) => b.realSol - a.realSol || a.mint.localeCompare(b.mint));
+  return liquid.length > 0 ? liquid[0].mint : null;
+}
+
+// ---------------------------------------------------------------------------
+// Batch handling and the stdin/stdout loop.
+// ---------------------------------------------------------------------------
+
+function openSlotCount(positions: any[]): number {
+  // Positions on the account plus buys already sent but not yet filled.
+  // Sells in flight still occupy their slot until the fill lands.
+  return positions.length + pendingBuys.size;
+}
+
+function handleBatch(msg: any): Order[] {
+  const nowSlot = Number(msg.slot ?? 0);
+  if (firstSlotSeen === null) firstSlotSeen = nowSlot;
+  for (const ev of msg.events ?? []) ingestEvent(ev);
+  for (const mark of msg.marks ?? []) ingestMark(mark);
+  for (const fill of msg.fills ?? []) ingestFill(fill, nowSlot);
+
+  const account = msg.account ?? {};
+  const positions: any[] = Array.isArray(account.positions) ? account.positions : [];
+  let cash = Number(account.cash_lamports ?? 0);
+  const orders: Order[] = [];
+
+  collectExits(positions, nowSlot, orders);
+
+  // Core entries get first claim on free slots and cash.
+  const coreCandidates = scanCoreCandidates(nowSlot, cash);
+  for (const candidate of coreCandidates) {
+    if (orders.length >= maxOrdersPerBatch) break;
+    if (openSlotCount(positions) >= maxOpenPositions) break;
+    if (candidate.ticketLamports > cash) continue;
+    pendingBuys.set(candidate.mint, "core");
+    cash -= candidate.ticketLamports;
     orders.push({
-      side: "buy", client_id: `b${++orderSeq}`, mint: c.mint,
-      quote_lamports: String(Math.floor(ticket * LAMPORTS)),
-      max_slippage_bps: CFG.slippageBps,
+      side: "buy",
+      client_id: nextClientId("c"),
+      mint: candidate.mint,
+      quote_lamports: String(candidate.ticketLamports),
+      max_slippage_bps: BUY_SLIPPAGE_BPS,
     });
   }
-  // paced guardrail filler: only when the distinct-coins pace lags
-  // the window, at most two at a time, never crowding core entries
-  const elapsed = startSlot >= 0 ? slot - startSlot : 0;
-  const paceTarget = (CFG.fillerTargetCoins * elapsed) / CFG.windowSlots + 4;
-  let fillerOpen = pendingFiller.size;
-  for (const p of positions.values()) if (p.filler) fillerOpen++;
+
+  // Filler only when pacing says we are behind, at most two open, and never
+  // taking the last free slot away from a future core dip.
+  const fillerOpen =
+    [...holdings.values()].filter((h) => h.lane === "filler").length +
+    [...pendingBuys.values()].filter((lane) => lane === "filler").length;
+  const fillerTicket = Math.floor(FILLER_TICKET_SOL * LAMPORTS_PER_SOL);
   if (
-    elapsed > 6_000 &&
-    tradedMints.size + pendingBuys.size < CFG.fillerTargetCoins &&
-    tradedMints.size < paceTarget &&
-    fillerOpen < 2 &&
-    positions.size + pendingBuys.size < 4 &&
-    orders.length < maxOrders
+    orders.length < maxOrdersPerBatch &&
+    fillerOpen < FILLER_MAX_OPEN &&
+    openSlotCount(positions) < maxOpenPositions - 1 &&
+    cash > fillerTicket * 4 &&
+    soldAfterBuy.size < FILLER_TARGET_COINS &&
+    fillerPaceBehind(nowSlot)
   ) {
-    let best: Coin | null = null;
-    for (const c of coins.values()) {
-      if (positions.has(c.mint) || pendingBuys.has(c.mint) || tradedMints.has(c.mint)) continue;
-      if (c.complete || c.price <= 0) continue;
-      if (c.realSol < 8 || c.realSol > 80) continue;
-      if (slot - c.lastSlot > 300) continue;
-      if (!best || c.realSol > best.realSol || (c.realSol === best.realSol && c.mint < best.mint)) best = c;
-    }
-    if (best) {
-      pendingBuys.add(best.mint);
-      pendingFiller.add(best.mint);
+    const mint = scanFillerCandidate(nowSlot);
+    if (mint) {
+      fillerAttempted.add(mint);
+      pendingBuys.set(mint, "filler");
       orders.push({
-        side: "buy", client_id: `b${++orderSeq}`, mint: best.mint,
-        quote_lamports: String(Math.floor(CFG.fillerTicketSol * LAMPORTS)),
-        max_slippage_bps: CFG.slippageBps,
+        side: "buy",
+        client_id: nextClientId("f"),
+        mint,
+        quote_lamports: String(fillerTicket),
+        max_slippage_bps: BUY_SLIPPAGE_BPS,
       });
     }
   }
+
   return orders;
 }
 
-function onBatch(msg: any): void {
-  const slot = num(msg.slot);
-  if (startSlot < 0) startSlot = slot;
-  lastSlotSeen = slot;
-  for (const ev of msg.events || []) onEvent(ev, slot);
-  for (const m of msg.marks || []) {
-    if (!m || typeof m.mint !== "string") continue;
-    const c = coinFor(m.mint, slot);
-    const vq = num(m.virtual_quote_reserves);
-    const vt = num(m.virtual_token_reserves);
-    if (vt > 0 && vq > 0) c.price = vq / vt;
-    c.realSol = num(m.real_quote_reserves) / LAMPORTS;
-  }
-  for (const f of msg.fills || []) onFill(f, slot);
-  if (msg.account) {
-    cashSol = num(msg.account.cash_lamports) / LAMPORTS;
-    // reconcile token balances the harness reports as authoritative
-    for (const pos of msg.account.positions || []) {
-      const p = positions.get(pos.mint);
-      if (p) p.tokens = BigInt(pos.token_amount || "0");
-    }
-  }
-  const orders = decide(slot);
-  process.stdout.write(JSON.stringify({ type: "reply", seq: msg.seq, orders }) + "\n");
+function handleHello(msg: any): void {
+  const caps = msg.caps ?? {};
+  if (Number.isFinite(caps.max_open_positions)) maxOpenPositions = Number(caps.max_open_positions);
+  if (Number.isFinite(caps.max_orders_per_batch)) maxOrdersPerBatch = Number(caps.max_orders_per_batch);
 }
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", (line) => {
-  const text = line.trim();
-  if (!text) return;
+
+rl.on("line", (line: string) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
   let msg: any;
-  try { msg = JSON.parse(text); } catch { return; }
-  if (msg.type === "hello") {
-    if (msg.capital) cashSol = num(msg.capital.lamports) / LAMPORTS;
-    if (msg.caps) {
-      maxOpen = num(msg.caps.max_open_positions) || maxOpen;
-      maxOrders = num(msg.caps.max_orders_per_batch) || maxOrders;
-    }
+  try {
+    msg = JSON.parse(trimmed);
+  } catch {
     return;
   }
-  if (msg.type === "batch") { onBatch(msg); return; }
-  if (msg.type === "done") { rl.close(); }
+  if (msg.type === "hello") {
+    handleHello(msg);
+    return;
+  }
+  if (msg.type === "batch") {
+    let orders: Order[] = [];
+    try {
+      orders = handleBatch(msg);
+    } catch {
+      orders = [];
+    }
+    process.stdout.write(JSON.stringify({ type: "reply", seq: msg.seq, orders }) + "\n");
+    return;
+  }
+  // "done" needs no reply; the harness closes the pipe after it.
 });
